@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import streamlit as st
 
-from db.database import DEFAULT_DB_PATH, init_db
+from db.database import DEFAULT_DB_PATH, get_connection, init_db
+from db.services.configuracion import evaluar_completitud
 from ui.pages import (
     agenda,
     configuracion,
@@ -35,18 +36,34 @@ def main() -> None:
     # Inicialización idempotente de la base de datos SQLite
     init_db(DEFAULT_DB_PATH)
 
+    if "pagina_actual" not in st.session_state:
+        st.session_state["pagina_actual"] = "Configuración"
+
+    with get_connection(DEFAULT_DB_PATH) as conn:
+        estado = evaluar_completitud(conn)
+
     with st.sidebar:
         st.title("SteticPro")
         st.caption("Punto Láser Center S.A.S. — Sede Manizales")
         st.caption(f"Fecha hoy (Colombia): {formatear_fecha(hoy_bogota())}")
         st.divider()
+
+        opciones = list(PAGINAS.keys())
         seleccion = st.radio(
             "Navegación",
-            options=list(PAGINAS.keys()),
-            index=5,  # Abre inicialmente en Configuración en Fase 0
+            options=opciones,
+            key="pagina_actual",
         )
         st.divider()
-        st.caption("Versión de desarrollo — Fase 0")
+
+        if estado["puede_agendar"] and estado["puede_evaluar"]:
+            st.success("Configuración completa")
+        elif estado["puede_agendar"]:
+            st.warning("Faltan parámetros para evaluar Z")
+        else:
+            st.error("Configuración pendiente")
+
+        st.caption("Versión de desarrollo — Fase 1")
 
     PAGINAS[seleccion]()
 
