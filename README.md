@@ -1,53 +1,58 @@
-# SteticPro — Programación y Evaluación de Agenda
+# SteticPro — Punto Láser Center S.A.S. (Sede Manizales)
 
-Aplicación interna desarrollada para **Punto Láser Center S.A.S. (sede Manizales)** como proyecto de Ingeniería Industrial. Permite agendar citas respetando la capacidad de las 3 cabinas, los bloques buffer, los tiempos de alistamiento/bioseguridad y la exclusividad de la máquina depiladora láser, así como registrar la ejecución real, evaluar la función objetivo $Z$ y comparar la agenda frente a alternativas simuladas.
+Aplicación interna en Python + Streamlit para programar citas respetando capacidad de cabinas, tiempos de alistamiento/bioseguridad y el recurso compartido (máquina láser), evaluar la agenda ejecutada mediante la función objetivo $Z$ y compararla mediante simulación.
 
 ## Requisitos previos
 
-- Python 3.10 o superior (recomendado 3.12)
-- `pip`
+- Python 3.10 o superior (recomendado Python 3.12).
 
-## Instalación y arranque local (un solo comando tras instalar dependencias)
+## Instalación y arranque local (un solo comando tras instalar)
 
 ```bash
+# 1. Crear y activar entorno virtual (recomendado)
+python -m venv .venv
+# Windows (PowerShell):
+.venv\Scripts\Activate.ps1
+# Linux / macOS:
+source .venv/bin/activate
+
+# 2. Instalar dependencias
 pip install -r requirements.txt
+
+# 3. Arrancar la aplicación
 streamlit run app.py
 ```
 
 Al iniciar, la aplicación crea automáticamente la base de datos SQLite en `data/steticpro.db` con:
-- Las 3 cabinas (sin colaboradora precargada).
-- Los 9 procedimientos nominales de la Tabla 1 del informe (`sigma` y `rho` nacen vacíos).
-- Un registro inicial de configuración con todos los parámetros del modelo en blanco (`NULL`), que deben diligenciarse desde la interfaz antes de agendar citas.
+- Las 3 cabinas sin colaboradora asignada.
+- Los 9 procedimientos de la Tabla 1 del informe (`σ` y `ρ` vacíos).
+- Un registro inicial de parámetros globales completamente vacío (sin valores inventados).
 
 ## Ejecutar pruebas
 
-Con `pytest`:
-
 ```bash
-pytest
+pytest -v
 ```
 
-O usando el módulo estándar de Python (sin dependencias externas):
-
-```bash
-python -m unittest discover -s tests -v
-```
+(También se pueden correr con la biblioteca estándar de Python: `python -m unittest discover -s tests -v`.)
 
 ## Despliegue en Streamlit Community Cloud (desde GitHub)
 
 1. Sube esta carpeta a un repositorio en GitHub.
-2. En [share.streamlit.io](https://share.streamlit.io/), crea una nueva app apuntando al repositorio y al archivo principal `app.py`.
-3. **Nota sobre persistencia:** el almacenamiento local de Streamlit Community Cloud es efímero tras reinicios o redespliegues. En fases posteriores la app incluirá respaldo y restauración del archivo `steticpro.db` desde la interfaz.
+2. En [share.streamlit.io](https://share.streamlit.io), crea una nueva app seleccionando el repositorio, la rama principal y como archivo principal `app.py`.
+3. Streamlit instalará automáticamente `requirements.txt` y ejecutará la aplicación.
+
+> **Nota sobre persistencia en Streamlit Cloud:** el disco local de Streamlit Community Cloud se reinicia tras periodos de inactividad o nuevos despliegues. En la Fase 7 se incluirá el botón de respaldo y restauración del archivo SQLite (`steticpro.db`).
 
 ## Estructura del proyecto
 
 ```text
 steticpro/
-├─ app.py                  # Punto de entrada de Streamlit
-├─ engine/                 # Motor matemático puro (sin BD ni interfaz)
-├─ db/                     # Esquema SQLite, conexión y carga inicial (seed)
-├─ ui/                     # Componentes y pantallas en español (Colombia)
-├─ tests/                  # Pruebas automatizadas por fase
+├─ app.py                  # Punto de entrada Streamlit
+├─ engine/                 # Motor matemático puro (sin BD, sin Streamlit, sin I/O)
+├─ db/                     # Esquema SQLite, conexión y carga inicial (Tabla 1)
+├─ ui/                     # Pantallas y componentes en español
+├─ tests/                  # Pruebas automáticas por fase
 ├─ requirements.txt
 └─ README.md
 ```

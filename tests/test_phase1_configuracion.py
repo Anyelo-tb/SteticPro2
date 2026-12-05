@@ -1,432 +1,364 @@
-"""Pruebas automatizadas de la Fase 1 (Configuración, validaciones, versionado y completitud)."""
+"""Pruebas de Fase 1: servicios de configuración, validaciones, Δ en vivo, versionado y completitud.
+
+Nota: todos los valores numéricos usados en este archivo son FIXTURES SOLO DE PRUEBA
+(no representan parámetros reales del negocio).
+"""
 
 from __future__ import annotations
 
+from pathlib import Path
 import tempfile
 import unittest
-from pathlib import Path
 
-from db.database import get_connection, init_db
+from db.database import get_connection, init_db, now_bogota_iso
 from db.services.configuracion import (
-    ValidationError,
-    actualizar_buffer,
-    actualizar_cabina,
-    actualizar_parametros_globales,
-    actualizar_procedimiento,
-    agregar_buffer,
-    calcular_preview_delta,
-    cambiar_estado_procedimiento,
-    crear_procedimiento,
-    eliminar_buffer,
+    ConfiguracionError,
+    calcular_delta_preview,
+    create_buffer,
+    create_procedimiento,
+    delete_buffer,
     evaluar_completitud,
-    hay_jornadas_abiertas_con_citas,
-    listar_buffers,
-    listar_cabinas,
-    listar_procedimientos,
-    normalizar_hhmm,
-    obtener_parametros_actuales,
+    get_active_parametros,
+    list_buffers,
+    list_cabinas,
+    list_procedimientos,
+    set_procedimiento_activo,
+    update_buffer,
+    update_cabina,
+    update_parametros,
+    update_procedimiento,
 )
 
 
 class TestPhase1Configuracion(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.db_path = Path(self._tmp.name) / "test_steticpro_f1.db"
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmpdir.name) / "test_phase1.db"
         init_db(self.db_path)
 
     def tearDown(self) -> None:
-        self._tmp.cleanup()
+        self._tmpdir.cleanup()
 
     def test_estado_inicial_bloquea_agendar_y_evaluar(self) -> None:
-        with get_connection(self.db_path) as conn:
-            estado = evaluar_completitud(conn)
+        estado = evaluar_completitud(self.db_path)
+        self.assertFalse(estado.listo_para_agendar)
+        self.assertFalse(estado.listo_para_evaluar)
+        self.assertEqual(estado.procedimientos_activos_total, 9)
+        self.assertEqual(len(estado.procedimientos_completos), 0)
+        self.assertEqual(len(estado.procedimientos_incompletos), 9)
+        self.assertEqual(len(estado.faltantes_globales_agendar), 5)
+        self.assertEqual(len(estado.faltantes_globales_evaluar), 4)
 
-        self.assertFalse(estado["puede_agendar"])
-        self.assertFalse(estado["puede_evaluar"])
-        campos_ag = {f["campo"] for f in estado["faltantes_agendar"]}
-        self.assertEqual(
-            campos_ag,
-            {"apertura", "cierre", "k", "grilla_g", "delta", "procedimientos"},
+    def test_validaciones_parametros_globales(self) -> None:
+        # Formato de hora inválido
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(apertura="8:00", cierre="18:00", db_path=self.db_path)
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(apertura="25:00", cierre="18:00", db_path=self.db_path)
+
+        # Cierre <= apertura
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(apertura="18:00", cierre="08:00", db_path=self.db_path)
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(apertura="08:00", cierre="08:00", db_path=self.db_path)
+
+        # Valores negativos / grilla inválida
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(k=-0.5, db_path=self.db_path)
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(delta=-1.0, db_path=self.db_path)
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(tau=-2.0, db_path=self.db_path)
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(grilla_g=0, db_path=self.db_path)
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(w1=0.0, w2=0.0, w3=0.0, db_path=self.db_path)
+
+    def test_guardado_parcial_preserva_null_sin_inventar_defaults(self) -> None:
+        res = update_parametros(
+            apertura="08:00",
+            cierre="18:00",
+            db_path=self.db_path,
         )
-        campos_ev = {f["campo"] for f in estado["faltantes_evaluar"]}
-        self.assertTrue({"tau", "w1", "w2", "w3"}.issubset(campos_ev))
-        self.assertEqual(len(estado["procedimientos_incompletos"]), 9)
-        self.assertEqual(len(estado["procedimientos_listos"]), 0)
-
-    def test_normalizar_hhmm_y_validaciones_globales(self) -> None:
-        self.assertEqual(normalizar_hhmm("8:05"), "08:05")
-        self.assertEqual(normalizar_hhmm("18:30"), "18:30")
-        self.assertIsNone(normalizar_hhmm("   "))
-
-        with self.assertRaises(ValidationError):
-            normalizar_hhmm("25:00")
-        with self.assertRaises(ValidationError):
-            normalizar_hhmm("08:60")
-        with self.assertRaises(ValidationError):
-            normalizar_hhmm("8am")
-
-        with get_connection(self.db_path) as conn:
-            # Cierre <= apertura
-            with self.assertRaises(ValidationError):
-                actualizar_parametros_globales(
-                    conn,
-                    apertura="18:00",
-                    cierre="08:00",
-                    k=None,
-                    delta=None,
-                    tau=None,
-                    grilla_g=None,
-                    w1=None,
-                    w2=None,
-                    w3=None,
-                )
-            # Valores negativos prohibidos
-            with self.assertRaises(ValidationError):
-                actualizar_parametros_globales(
-                    conn,
-                    apertura="08:00",
-                    cierre="18:00",
-                    k=-0.5,
-                    delta=None,
-                    tau=None,
-                    grilla_g=None,
-                    w1=None,
-                    w2=None,
-                    w3=None,
-                )
-            # Grilla debe ser entero > 0 y <= T
-            with self.assertRaises(ValidationError):
-                actualizar_parametros_globales(
-                    conn,
-                    apertura="08:00",
-                    cierre="09:00",
-                    k=1.0,
-                    delta=5.0,
-                    tau=10.0,
-                    grilla_g=90,
-                    w1=None,
-                    w2=None,
-                    w3=None,
-                )
-
-    def test_desbloqueo_progresivo_agendar_y_evaluar(self) -> None:
-        with get_connection(self.db_path) as conn:
-            # 1. Definir parámetros globales de agendamiento (dejar tau y pesos en None)
-            params = actualizar_parametros_globales(
-                conn,
-                apertura="08:00",
-                cierre="18:00",
-                k=1.5,
-                delta=5.0,
-                tau=None,
-                grilla_g=5,
-                w1=None,
-                w2=None,
-                w3=None,
-            )
-            self.assertEqual(params["duracion_jornada_T"], 600)
-            estado = evaluar_completitud(conn)
-            # Sigue bloqueado porque ningún procedimiento tiene sigma y rho
-            self.assertFalse(estado["puede_agendar"])
-            self.assertEqual(
-                [f["campo"] for f in estado["faltantes_agendar"]],
-                ["procedimientos"],
-            )
-
-            # 2. Completar sigma y rho en un procedimiento (fixture solo de prueba)
-            procs = listar_procedimientos(conn)
-            primero = procs[0]
-            actualizar_procedimiento(
-                conn,
-                primero["id"],
-                nombre=primero["nombre"],
-                categoria=primero["categoria"],
-                mu=primero["mu"],
-                sigma=2.0,
-                rho=3.0,
-                requiere_maquina=primero["requiere_maquina"],
-                activo=True,
-            )
-            estado = evaluar_completitud(conn)
-            self.assertTrue(estado["puede_agendar"])
-            self.assertFalse(estado["puede_evaluar"])
-            self.assertEqual(len(estado["procedimientos_listos"]), 1)
-            self.assertEqual(len(estado["procedimientos_incompletos"]), 8)
-
-            # 3. Pesos todos en 0 no desbloquean evaluación
-            actualizar_parametros_globales(
-                conn,
-                apertura="08:00",
-                cierre="18:00",
-                k=1.5,
-                delta=5.0,
-                tau=10.0,
-                grilla_g=5,
-                w1=0.0,
-                w2=0.0,
-                w3=0.0,
-            )
-            estado = evaluar_completitud(conn)
-            self.assertFalse(estado["puede_evaluar"])
-
-            # 4. Pesos válidos desbloquean evaluación
-            actualizar_parametros_globales(
-                conn,
-                apertura="08:00",
-                cierre="18:00",
-                k=1.5,
-                delta=5.0,
-                tau=10.0,
-                grilla_g=5,
-                w1=0.5,
-                w2=0.3,
-                w3=0.2,
-            )
-            estado = evaluar_completitud(conn)
-            self.assertTrue(estado["puede_agendar"])
-            self.assertTrue(estado["puede_evaluar"])
-
-    def test_delta_no_es_obligatorio_si_no_hay_procedimientos_laser_activos(self) -> None:
-        with get_connection(self.db_path) as conn:
-            for p in listar_procedimientos(conn):
-                if p["requiere_maquina"]:
-                    cambiar_estado_procedimiento(conn, p["id"], False)
-                else:
-                    actualizar_procedimiento(
-                        conn,
-                        p["id"],
-                        nombre=p["nombre"],
-                        categoria=p["categoria"],
-                        mu=p["mu"],
-                        sigma=2.0,
-                        rho=5.0,
-                        requiere_maquina=False,
-                        activo=True,
-                    )
-            actualizar_parametros_globales(
-                conn,
-                apertura="08:00",
-                cierre="18:00",
-                k=1.0,
-                delta=None,
-                tau=None,
-                grilla_g=5,
-                w1=None,
-                w2=None,
-                w3=None,
-            )
-            estado = evaluar_completitud(conn)
-            self.assertTrue(estado["puede_agendar"])
-
-    def test_preview_delta_exacto_y_redondeado_ceil(self) -> None:
-        # Caso con máquina láser (m=1): 3 + 20 + 1.25*3.5 + 4 = 31.375 -> ceil = 32
-        prev_laser = calcular_preview_delta(
-            {"mu": 20.0, "sigma": 3.5, "rho": 3.0, "requiere_maquina": True},
-            {"k": 1.25, "delta": 4.0},
-        )
-        self.assertTrue(prev_laser["calculable"])
-        self.assertAlmostEqual(prev_laser["delta_exacto"], 31.375)
-        self.assertEqual(prev_laser["delta_redondeado"], 32)
-        self.assertEqual(prev_laser["desglose"]["m_por_delta"], 4.0)
-
-        # Caso sin máquina láser (m=0): no requiere delta
-        prev_sin_laser = calcular_preview_delta(
-            {"mu": 45.0, "sigma": 4.0, "rho": 5.0, "requiere_maquina": False},
-            {"k": 1.0, "delta": None},
-        )
-        self.assertTrue(prev_sin_laser["calculable"])
-        self.assertEqual(prev_sin_laser["delta_exacto"], 54.0)
-        self.assertEqual(prev_sin_laser["delta_redondeado"], 54)
-        self.assertEqual(prev_sin_laser["desglose"]["m_por_delta"], 0.0)
-
-        # Caso incompleto: informa exactamente qué falta
-        prev_inc = calcular_preview_delta(
-            {"mu": 10.0, "sigma": None, "rho": None, "requiere_maquina": True},
-            {"k": None, "delta": None},
-        )
-        self.assertFalse(prev_inc["calculable"])
-        self.assertEqual(len(prev_inc["faltantes"]), 4)
+        self.assertEqual(res["apertura"], "08:00")
+        self.assertEqual(res["cierre"], "18:00")
+        self.assertEqual(res["duracion_jornada_T"], 600)
+        for campo in ("k", "delta", "tau", "grilla_g", "w1", "w2", "w3"):
+            self.assertIsNone(res[campo])
 
     def test_buffers_crud_y_validaciones(self) -> None:
-        with get_connection(self.db_path) as conn:
-            actualizar_parametros_globales(
-                conn,
-                apertura="08:00",
-                cierre="18:00",
-                k=None,
-                delta=None,
-                tau=None,
-                grilla_g=None,
-                w1=None,
-                w2=None,
-                w3=None,
+        # Sin horario no se pueden crear buffers
+        with self.assertRaises(ConfiguracionError):
+            create_buffer(
+                hora_inicio="12:00",
+                hora_fin="13:00",
+                etiqueta="Almuerzo",
+                db_path=self.db_path,
             )
-            b1 = agregar_buffer(
-                conn, hora_inicio="12:00", hora_fin="13:00", etiqueta="Almuerzo"
+
+        update_parametros(apertura="08:00", cierre="18:00", db_path=self.db_path)
+
+        # Fuera de jornada
+        with self.assertRaises(ConfiguracionError):
+            create_buffer(
+                hora_inicio="07:30",
+                hora_fin="08:30",
+                etiqueta="Temprano",
+                db_path=self.db_path,
             )
-            self.assertEqual(b1["duracion_min"], 60)
-
-            # Solapamiento rechazado
-            with self.assertRaises(ValidationError):
-                agregar_buffer(
-                    conn, hora_inicio="12:30", hora_fin="13:30", etiqueta="Solapado"
-                )
-            # Fuera de jornada rechazado
-            with self.assertRaises(ValidationError):
-                agregar_buffer(
-                    conn, hora_inicio="07:30", hora_fin="08:00", etiqueta="Muy temprano"
-                )
-            # No se puede mover cierre antes del fin de un buffer existente
-            with self.assertRaises(ValidationError):
-                actualizar_parametros_globales(
-                    conn,
-                    apertura="08:00",
-                    cierre="12:30",
-                    k=None,
-                    delta=None,
-                    tau=None,
-                    grilla_g=None,
-                    w1=None,
-                    w2=None,
-                    w3=None,
-                )
-
-            # Editar y eliminar funcionan
-            b1_edit = actualizar_buffer(
-                conn, b1["id"], hora_inicio="12:15", hora_fin="13:15", etiqueta="Almuerzo equipo"
+        # Fin <= inicio
+        with self.assertRaises(ConfiguracionError):
+            create_buffer(
+                hora_inicio="13:00",
+                hora_fin="12:00",
+                etiqueta="Invertido",
+                db_path=self.db_path,
             )
-            self.assertEqual(b1_edit["hora_inicio"], "12:15")
-            eliminar_buffer(conn, b1["id"])
-            self.assertEqual(len(listar_buffers(conn)), 0)
 
-    def test_versionado_protege_snapshots_de_jornadas_existentes(self) -> None:
-        with get_connection(self.db_path) as conn:
-            actualizar_parametros_globales(
-                conn,
-                apertura="08:00",
-                cierre="18:00",
-                k=1.0,
-                delta=5.0,
-                tau=10.0,
-                grilla_g=5,
-                w1=0.4,
-                w2=0.3,
-                w3=0.3,
+        b1 = create_buffer(
+            hora_inicio="12:00",
+            hora_fin="13:00",
+            etiqueta="Almuerzo",
+            db_path=self.db_path,
+        )
+        # Solapamiento parcial rechazado
+        with self.assertRaises(ConfiguracionError):
+            create_buffer(
+                hora_inicio="12:30",
+                hora_fin="13:30",
+                etiqueta="Choque",
+                db_path=self.db_path,
             )
-            b_v1 = agregar_buffer(
-                conn, hora_inicio="12:00", hora_fin="13:00", etiqueta="Almuerzo"
-            )
-            p_v1 = obtener_parametros_actuales(conn)
-            self.assertEqual(p_v1["version"], 1)
+        # Buffer adyacente permitido
+        b2 = create_buffer(
+            hora_inicio="13:00",
+            hora_fin="13:30",
+            etiqueta="Desinfección",
+            db_path=self.db_path,
+        )
 
-            # Crear una jornada referenciando el snapshot v1 y una cita confirmada
-            cur_j = conn.execute(
-                """
-                INSERT INTO jornadas (fecha, estado, es_sintetica, parametros_snapshot_id, creado_en)
-                VALUES ('2026-12-04', 'abierta', 0, ?, '2026-12-04T08:00:00-05:00')
-                """,
-                (p_v1["id"],),
-            )
-            jornada_id = cur_j.lastrowid
-            cur_cli = conn.execute(
-                "INSERT INTO clientes (nombre, telefono, creado_en) VALUES ('Cliente Prueba', NULL, '2026-12-04T08:00:00-05:00')"
-            )
-            proc_id = listar_procedimientos(conn)[0]["id"]
-            conn.execute(
-                """
-                INSERT INTO citas (
-                    jornada_id, cliente_id, procedimiento_id, s_n, c_n,
-                    delta_reservado, estado, origen, creado_en
-                ) VALUES (?, ?, ?, 0, 1, 20, 'confirmada', 'recomendada', '2026-12-04T08:00:00-05:00')
-                """,
-                (jornada_id, cur_cli.lastrowid, proc_id),
-            )
-            conn.commit()
+        lista = list_buffers(self.db_path)
+        self.assertEqual(len(lista), 2)
+        self.assertEqual(lista[0]["inicio_desde_apertura"], 240)
+        self.assertEqual(lista[0]["duracion_min"], 60)
 
-            # Detección de jornadas abiertas con citas confirmadas
-            activas = hay_jornadas_abiertas_con_citas(conn)
-            self.assertEqual(len(activas), 1)
-            self.assertEqual(activas[0]["citas_confirmadas"], 1)
+        # No permitir acortar cierre si deja un buffer afuera
+        with self.assertRaises(ConfiguracionError):
+            update_parametros(apertura="08:00", cierre="13:15", db_path=self.db_path)
 
-            # Modificar parámetros debe crear versión 2 sin tocar versión 1
-            p_v2 = actualizar_parametros_globales(
-                conn,
-                apertura="08:00",
-                cierre="19:00",
-                k=1.5,
-                delta=5.0,
-                tau=10.0,
-                grilla_g=5,
-                w1=0.4,
-                w2=0.3,
-                w3=0.3,
-            )
-            self.assertEqual(p_v2["version"], 2)
-            self.assertEqual(p_v2["cierre"], "19:00")
-            self.assertEqual(len(p_v2["buffers"]), 1)
+        # Editar y eliminar
+        update_buffer(
+            b2["id"],
+            hora_inicio="15:00",
+            hora_fin="15:15",
+            etiqueta="Pausa activa",
+            db_path=self.db_path,
+        )
+        delete_buffer(b1["id"], db_path=self.db_path)
+        lista_final = list_buffers(self.db_path)
+        self.assertEqual(len(lista_final), 1)
+        self.assertEqual(lista_final[0]["etiqueta"], "Pausa activa")
 
-            # Verificar que v1 y su buffer siguen intactos
-            v1_db = conn.execute(
-                "SELECT * FROM parametros_config WHERE version = 1"
-            ).fetchone()
-            self.assertEqual(v1_db["cierre"], "18:00")
-            self.assertEqual(v1_db["k"], 1.0)
-            self.assertEqual(len(listar_buffers(conn, int(v1_db["id"]))), 1)
+    def test_calculo_delta_preview_con_y_sin_maquina_y_ceil(self) -> None:
+        # Fixture de prueba: con máquina -> 5 + 20 + 1.5*3.1 + 5 = 34.65 -> ceil = 35
+        con_maq = calcular_delta_preview(
+            mu=20.0,
+            sigma=3.1,
+            rho=5.0,
+            requiere_maquina=True,
+            k=1.5,
+            delta=5.0,
+        )
+        self.assertTrue(con_maq.calculable)
+        self.assertAlmostEqual(con_maq.delta_exacto, 34.65, places=6)
+        self.assertEqual(con_maq.delta_redondeado, 35)
 
-            # Eliminar buffer en v2 no toca v1 (y si v2 no está en uso, mantiene v2)
-            eliminar_buffer(conn, p_v2["buffers"][0]["id"])
-            self.assertEqual(len(listar_buffers(conn, int(p_v2["id"]))), 0)
-            self.assertEqual(len(listar_buffers(conn, int(v1_db["id"]))), 1)
-            self.assertIsNotNone(b_v1["id"])
+        # Fixture de prueba: sin máquina -> delta no se exige ni se suma
+        sin_maq = calcular_delta_preview(
+            mu=45.0,
+            sigma=4.0,
+            rho=10.0,
+            requiere_maquina=False,
+            k=1.0,
+            delta=None,
+        )
+        self.assertTrue(sin_maq.calculable)
+        self.assertAlmostEqual(sin_maq.delta_exacto, 59.0, places=6)
+        self.assertEqual(sin_maq.delta_redondeado, 59)
 
-    def test_procedimientos_crud_y_desactivacion_sin_borrar(self) -> None:
-        with get_connection(self.db_path) as conn:
-            nuevo = crear_procedimiento(
-                conn,
+        # Faltantes reportados cuando falta sigma o delta en láser
+        incompleto = calcular_delta_preview(
+            mu=10.0,
+            sigma=None,
+            rho=5.0,
+            requiere_maquina=True,
+            k=1.0,
+            delta=None,
+        )
+        self.assertFalse(incompleto.calculable)
+        self.assertEqual(incompleto.faltantes, ("σ", "δ"))
+
+    def test_procedimientos_crud_y_desactivacion_conserva_historial(self) -> None:
+        nuevo = create_procedimiento(
+            nombre="Hydrafacial individual",
+            categoria="Tratamientos faciales",
+            mu=45.0,
+            sigma=5.0,
+            rho=10.0,
+            requiere_maquina=False,
+            db_path=self.db_path,
+        )
+        self.assertEqual(nuevo["nombre"], "Hydrafacial individual")
+
+        # Nombre duplicado rechazado
+        with self.assertRaises(ConfiguracionError):
+            create_procedimiento(
                 nombre="Hydrafacial individual",
                 categoria="Tratamientos faciales",
-                mu=45.0,
-                sigma=5.0,
-                rho=10.0,
-                requiere_maquina=False,
+                mu=40.0,
+                db_path=self.db_path,
             )
-            self.assertEqual(nuevo["nombre"], "Hydrafacial individual")
-            self.assertTrue(nuevo["activo"])
 
-            # Nombre duplicado (case-insensitive) rechazado
-            with self.assertRaises(ValidationError):
-                crear_procedimiento(
-                    conn,
-                    nombre="hydrafacial individual",
-                    categoria="Tratamientos faciales",
-                    mu=30.0,
-                )
+        # Desactivar no elimina el registro
+        set_procedimiento_activo(nuevo["id"], False, db_path=self.db_path)
+        todos = list_procedimientos(solo_activos=False, db_path=self.db_path)
+        activos = list_procedimientos(solo_activos=True, db_path=self.db_path)
+        self.assertEqual(len(todos), 10)
+        self.assertEqual(len(activos), 9)
 
-            # Desactivar conserva el registro en BD
-            desact = cambiar_estado_procedimiento(conn, nuevo["id"], False)
-            self.assertFalse(desact["activo"])
-            activos = listar_procedimientos(conn, solo_activos=True)
-            todos = listar_procedimientos(conn, solo_activos=False)
-            self.assertEqual(len(todos), 10)
-            self.assertEqual(len(activos), 9)
+    def test_desbloqueo_progresivo_completitud(self) -> None:
+        # 1. Definir globales de agendamiento (fixture de prueba)
+        update_parametros(
+            apertura="08:00",
+            cierre="18:00",
+            k=1.0,
+            delta=5.0,
+            grilla_g=5,
+            db_path=self.db_path,
+        )
+        # Sigue bloqueado porque ningún procedimiento tiene sigma y rho
+        est1 = evaluar_completitud(self.db_path)
+        self.assertFalse(est1.listo_para_agendar)
+        self.assertEqual(est1.faltantes_globales_agendar, ())
 
-    def test_cabinas_crud(self) -> None:
-        with get_connection(self.db_path) as conn:
-            actualizada = actualizar_cabina(
-                conn, 1, nombre="Cabina 1", colaboradora="Laura"
+        # 2. Completar 1 procedimiento -> habilita agendar, sigue bloqueando evaluar
+        procs = list_procedimientos(db_path=self.db_path)
+        p0 = procs[0]
+        update_procedimiento(
+            p0["id"],
+            nombre=p0["nombre"],
+            categoria=p0["categoria"],
+            mu=p0["mu"],
+            sigma=3.0,
+            rho=5.0,
+            requiere_maquina=p0["requiere_maquina"],
+            activo=True,
+            db_path=self.db_path,
+        )
+        est2 = evaluar_completitud(self.db_path)
+        self.assertTrue(est2.listo_para_agendar)
+        self.assertFalse(est2.listo_para_evaluar)
+        self.assertEqual(len(est2.procedimientos_completos), 1)
+        self.assertEqual(len(est2.procedimientos_incompletos), 8)
+
+        # 3. Completar tau y w1..w3 -> habilita evaluar
+        update_parametros(
+            apertura="08:00",
+            cierre="18:00",
+            k=1.0,
+            delta=5.0,
+            tau=10.0,
+            grilla_g=5,
+            w1=0.5,
+            w2=0.3,
+            w3=0.2,
+            db_path=self.db_path,
+        )
+        est3 = evaluar_completitud(self.db_path)
+        self.assertTrue(est3.listo_para_agendar)
+        self.assertTrue(est3.listo_para_evaluar)
+
+    def test_versionado_preserva_snapshot_si_existe_jornada(self) -> None:
+        v1 = update_parametros(
+            apertura="08:00",
+            cierre="18:00",
+            k=1.0,
+            delta=5.0,
+            grilla_g=5,
+            db_path=self.db_path,
+        )
+        self.assertEqual(v1["version"], 1)
+        create_buffer(
+            hora_inicio="12:00",
+            hora_fin="13:00",
+            etiqueta="Almuerzo",
+            db_path=self.db_path,
+        )
+
+        # Simular una jornada que referencia el snapshot v1
+        conn = get_connection(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO jornada (fecha, estado, es_sintetica, parametros_snapshot_id, creado_en)
+                VALUES ('2026-12-04', 'abierta', 0, ?, ?)
+                """,
+                (v1["id"], now_bogota_iso()),
             )
-            self.assertEqual(actualizada["colaboradora"], "Laura")
+            conn.commit()
+        finally:
+            conn.close()
 
-            # Cadena vacía vuelve a None
-            limpia = actualizar_cabina(conn, 1, nombre="Cabina 1", colaboradora="   ")
-            self.assertIsNone(limpia["colaboradora"])
+        # Al modificar parámetros ahora, debe crearse versión 2 y conservar v1 intacta
+        v2 = update_parametros(
+            apertura="08:00",
+            cierre="18:00",
+            k=1.5,
+            delta=5.0,
+            grilla_g=5,
+            db_path=self.db_path,
+        )
+        self.assertEqual(v2["version"], 2)
+        self.assertNotEqual(v2["id"], v1["id"])
+        self.assertEqual(v2["k"], 1.5)
 
-            # Cabina fuera de 1..3 rechazada
-            with self.assertRaises(ValidationError):
-                actualizar_cabina(conn, 4, nombre="Cabina 4", colaboradora="Ana")
+        # Los buffers deben haberse clonado a v2 y conservado en v1
+        bufs_v2 = list_buffers(self.db_path)
+        self.assertEqual(len(bufs_v2), 1)
+        self.assertEqual(bufs_v2[0]["parametros_config_id"], v2["id"])
 
-            cabinas = listar_cabinas(conn)
-            self.assertEqual(len(cabinas), 3)
+        conn = get_connection(self.db_path)
+        try:
+            v1_row = conn.execute(
+                "SELECT k, activo FROM parametros_config WHERE id = ?", (v1["id"],)
+            ).fetchone()
+            bufs_v1 = conn.execute(
+                "SELECT COUNT(*) FROM bloque_buffer WHERE parametros_config_id = ?",
+                (v1["id"],),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+        self.assertEqual(v1_row["k"], 1.0)
+        self.assertEqual(v1_row["activo"], 0)
+        self.assertEqual(bufs_v1, 1)
+
+    def test_cabinas_edicion_y_validacion(self) -> None:
+        cab = update_cabina(
+            1, nombre="Cabina 1 — Principal", colaboradora="Ana María", db_path=self.db_path
+        )
+        self.assertEqual(cab["colaboradora"], "Ana María")
+
+        # Vaciar colaboradora vuelve a NULL
+        cab2 = update_cabina(
+            1, nombre="Cabina 1", colaboradora="   ", db_path=self.db_path
+        )
+        self.assertIsNone(cab2["colaboradora"])
+
+        with self.assertRaises(ConfiguracionError):
+            update_cabina(4, nombre="Cabina 4", colaboradora=None, db_path=self.db_path)
+
+        self.assertEqual(len(list_cabinas(self.db_path)), 3)
 
 
 if __name__ == "__main__":

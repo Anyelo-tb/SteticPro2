@@ -1,60 +1,69 @@
-"""Banner bloqueante de completitud de parámetros (Sección 8.5 de SPEC.md)."""
+"""Banner bloqueante reutilizable cuando faltan parámetros del modelo (Sección 8.5)."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 import streamlit as st
 
-from db.database import DEFAULT_DB_PATH, get_connection
+from db.database import DEFAULT_DB_PATH
 from db.services.configuracion import evaluar_completitud
 
 
-def mostrar_banner_bloqueo(modo: Literal["agendar", "evaluar"]) -> bool:
-    """Verifica si los parámetros están completos para el módulo indicado.
+def ir_a_configuracion() -> None:
+    """Redirige la navegación lateral a la pantalla de Configuración."""
+    st.session_state["pagina_actual"] = "Configuración"
 
-    Devuelve `True` si el módulo puede operar, o muestra un banner bloqueante
-    con acceso directo a Configuración y devuelve `False`.
+
+def render_banner_bloqueo(
+    contexto: Literal["agendar", "evaluar"],
+    *,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> bool:
+    """Muestra un aviso bloqueante si faltan parámetros requeridos.
+
+    Devuelve True si el módulo puede operar, o False si debe permanecer bloqueado.
     """
-    with get_connection(DEFAULT_DB_PATH) as conn:
-        estado = evaluar_completitud(conn)
+    estado = evaluar_completitud(db_path)
 
-    habilitado = (
-        estado["puede_agendar"] if modo == "agendar" else estado["puede_evaluar"]
-    )
-    faltantes = (
-        estado["faltantes_agendar"]
-        if modo == "agendar"
-        else estado["faltantes_evaluar"]
-    )
+    if contexto == "agendar":
+        if estado.listo_para_agendar:
+            if estado.procedimientos_incompletos:
+                nombres = ", ".join(
+                    f"{p['nombre']} (falta {' y '.join(p['faltantes'])})"
+                    for p in estado.procedimientos_incompletos
+                )
+                st.warning(
+                    "Algunos procedimientos activos aún tienen parámetros sin definir "
+                    f"y no podrán agendarse hasta completarlos: {nombres}."
+                )
+            return True
 
-    if not habilitado:
-        accion = "agendar citas" if modo == "agendar" else "evaluar la función objetivo Z"
-        lineas = [
-            f"**Configuración incompleta:** no es posible {accion} hasta definir los siguientes parámetros obligatorios:",
-            "",
-        ]
-        for item in faltantes:
-            lineas.append(f"- **{item['seccion']}** → {item['descripcion']}")
-        st.error("\n".join(lineas))
-
-        if st.button(
-            "Ir a Configuración para completarlos",
-            key=f"btn_ir_config_{modo}",
+        st.error(
+            "**Agendamiento bloqueado — Faltan parámetros del modelo por definir.**\n\n"
+            + "\n".join(f"- {m}" for m in estado.mensajes_bloqueo_agendar)
+        )
+        st.button(
+            "Ir a Configuración para completar parámetros",
             type="primary",
-        ):
-            st.session_state["pagina_actual"] = "Configuración"
-            st.rerun()
+            on_click=ir_a_configuracion,
+            key=f"btn_ir_config_{contexto}",
+        )
         return False
 
-    if modo == "agendar" and estado["procedimientos_incompletos"]:
-        nombres = ", ".join(
-            f"{p['nombre']} (falta {' y '.join(p['faltantes'])})"
-            for p in estado["procedimientos_incompletos"]
-        )
-        st.warning(
-            f"Hay {len(estado['procedimientos_incompletos'])} procedimiento(s) activo(s) "
-            f"sin σ o ρ definidos; permanecerán deshabilitados al agendar hasta completarlos: {nombres}."
-        )
+    # contexto == "evaluar"
+    if estado.listo_para_evaluar:
+        return True
 
-    return True
+    st.error(
+        "**Evaluación bloqueada — Faltan parámetros del modelo por definir.**\n\n"
+        + "\n".join(f"- {m}" for m in estado.mensajes_bloqueo_evaluar)
+    )
+    st.button(
+        "Ir a Configuración para completar parámetros",
+        type="primary",
+        on_click=ir_a_configuracion,
+        key=f"btn_ir_config_{contexto}",
+    )
+    return False

@@ -1,1 +1,1 @@
-"""Interfaz de usuario en Streamlit (español - Colombia)."""
+"""Componentes y vistas de la interfaz Streamlit de SteticPro."""
